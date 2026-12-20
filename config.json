@@ -1,0 +1,28 @@
+﻿{
+    "target_drives":  [
+                          "D:\\",
+                          "E:\\"
+                      ],
+    "exclude_dirs":  [
+                         ".git",
+                         "node_modules",
+                         ".venv",
+                         "__pycache__",
+                         "$RECYCLE.BIN",
+                         "System Volume Information"
+                     ],
+    "exclude_files":  [
+                          "desktop.ini",
+                          "Thumbs.db",
+                          ".DS_Store"
+                      ],
+    "skip_symlinks":  true,
+    "md_max_kb":  500,
+    "log_retention_days":  30,
+    "schedule_time":  "21:00",
+    "task_name":  "SuperDriveMapScanner",
+    "output_repo_dir":  "output_repo",
+    "remote_repo_url":  "",
+    "max_search_results":  50
+}
+
