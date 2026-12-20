@@ -6,6 +6,7 @@ Công cụ quét ổ `D:\` và `E:\` đến từng file, tạo bản đồ cây 
 - **`SuperDriveMap.bat`** — Mở menu tương tác chính.
 - **`QuickSync.bat`** — Quét & đồng bộ thẳng lên GitHub.
 - **`QuickSearch.bat`** — Mở thẳng ô tìm kiếm nhanh trong CSV index.
+- **`OpenExplorer.bat`** — Sinh & mở giao diện **HTML File Explorer** (giống Windows 11 File Explorer, kèm bảng Logs & Diagnostics).
 
 ## Cấu hình (`config.json`)
 - `target_drives`: Danh sách ổ quét (mặc định `["D:\\", "E:\\"]`).

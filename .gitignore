@@ -3,5 +3,6 @@ __pycache__/
 *.py[cod]
 logs/
 output_repo/
+viewer/
 .agents/
 *.lock

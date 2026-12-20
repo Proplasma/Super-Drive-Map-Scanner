@@ -5,11 +5,13 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+import webbrowser
 from datetime import datetime
 from typing import List, Optional
 
 from rich import box
 from rich.console import Console
+from rich.markup import escape as rich_escape
 from rich.panel import Panel
 from rich.progress import (
     BarColumn,
@@ -24,6 +26,7 @@ from rich.table import Table
 from . import __version__
 from .config import CONFIG_PATH, LOGS_DIR, ScannerConfig, load_config, save_config
 from .exporter import export_all
+from .html_viewer import build_html_viewer, run_diagnostics
 from .lock import ScanLockError, acquire_lock
 from .logger import (
     ERRORS_LOG_FILE,
@@ -81,6 +84,11 @@ def run_scan_pipeline(
                 sync_res: Optional[SyncResult] = None
                 if do_sync:
                     sync_res = sync_output_repo(cfg, results, logger)
+                try:
+                    vb = build_html_viewer(cfg)
+                    logger.info("Updated HTML Explorer (%d files, %.2f MB).", vb.total_files, vb.data_size_mb)
+                except Exception as exc:
+                    logger.warning("Failed to update HTML Explorer: %s", exc)
             else:
                 with Progress(
                     SpinnerColumn(),
@@ -167,6 +175,11 @@ def run_scan_pipeline(
                             detail=f"[{color}]{sync_res.status}[/]",
                         )
                         progress.advance(overall)
+                    try:
+                        vb = build_html_viewer(cfg)
+                        logger.info("Updated HTML Explorer (%d files, %.2f MB).", vb.total_files, vb.data_size_mb)
+                    except Exception as exc:
+                        logger.warning("Failed to update HTML Explorer: %s", exc)
                     progress.update(overall, detail="[green]Hoàn tất![/]")
 
             duration = (datetime.now() - started_at).total_seconds()
@@ -326,13 +339,35 @@ def show_status_and_logs(cfg: ScannerConfig) -> None:
     today_log = LOGS_DIR / f"{datetime.now().strftime('%Y-%m-%d')}.log"
     recent = tail_file(today_log, 12)
     if recent:
-        console.print(Panel("\n".join(recent), title=f"Log hôm nay ({today_log.name})", border_style="cyan"))
+        console.print(Panel("\n".join(rich_escape(ln) for ln in recent), title=f"Log hôm nay ({today_log.name})", border_style="cyan"))
 
     err_recent = tail_file(ERRORS_LOG_FILE, 8)
     if err_recent:
-        console.print(Panel("\n".join(err_recent), title="errors.log gần đây", border_style="yellow"))
+        console.print(Panel("\n".join(rich_escape(ln) for ln in err_recent), title="errors.log gần đây", border_style="yellow"))
     else:
         console.print("[green]Không có cảnh báo/lỗi nào trong errors.log.[/]")
+
+    checks = run_diagnostics(cfg)
+    diag_lines = []
+    for c in checks:
+        icon = "[green]✔[/]" if c["level"] == "ok" else ("[yellow]⚠[/]" if c["level"] == "warn" else "[red]✖[/]")
+        diag_lines.append(f"{icon} [bold]{c['title']}[/] — [dim]{c['detail']}[/]")
+    console.print(Panel("\n".join(diag_lines), title="Chẩn đoán Scan / Upload", border_style="blue"))
+
+
+def open_html_explorer(cfg: ScannerConfig, open_browser: bool = True) -> int:
+    try:
+        vb = build_html_viewer(cfg)
+        console.print(
+            f"[green]✔ Đã tạo HTML Explorer:[/] {vb.html_path} "
+            f"([bold]{vb.total_files:,}[/] file · [bold]{vb.data_size_mb:.2f} MB[/])"
+        )
+        if open_browser:
+            webbrowser.open(vb.html_path.as_uri())
+        return 0
+    except Exception as exc:
+        console.print(f"[red]✖ Không tạo được HTML Explorer: {exc}[/]")
+        return 1
 
 
 def manage_schedule(cfg: ScannerConfig) -> None:
@@ -389,11 +424,12 @@ def interactive_menu(cfg: ScannerConfig) -> None:
         console.print("  [bold cyan]4.[/] Xem Trạng thái & Log hệ thống")
         console.print("  [bold cyan]5.[/] Quản lý lịch tự động (Task Scheduler)")
         console.print("  [bold cyan]6.[/] Cấu hình URL GitHub Private Repo")
+        console.print("  [bold cyan]7.[/] Mở giao diện HTML File Explorer (kiểu Windows)")
         console.print("  [bold cyan]0.[/] Thoát")
         console.print()
 
         choice = Prompt.ask(
-            "Chọn chức năng", choices=["0", "1", "2", "3", "4", "5", "6"], default="1"
+            "Chọn chức năng", choices=["0", "1", "2", "3", "4", "5", "6", "7"], default="1"
         )
         if choice == "0":
             console.print("[dim]Tạm biệt![/]")
@@ -410,6 +446,8 @@ def interactive_menu(cfg: ScannerConfig) -> None:
             manage_schedule(cfg)
         elif choice == "6":
             configure_remote(cfg)
+        elif choice == "7":
+            open_html_explorer(cfg, open_browser=True)
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -423,6 +461,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--schedule-install", action="store_true", help="Install daily scheduled task")
     parser.add_argument("--schedule-status", action="store_true", help="Check scheduled task status")
     parser.add_argument("--schedule-remove", action="store_true", help="Remove scheduled task")
+    parser.add_argument("--html", action="store_true", help="Build and open Windows Explorer HTML viewer")
+    parser.add_argument("--html-only", action="store_true", help="Build HTML viewer without opening browser")
     args = parser.parse_args(argv)
 
     cfg = load_config()
@@ -452,6 +492,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         res = remove_task(cfg, logger)
         console.print(res.message)
         return 0 if res.ok else 1
+    if args.html:
+        return open_html_explorer(cfg, open_browser=True)
+    if args.html_only:
+        return open_html_explorer(cfg, open_browser=False)
 
     interactive_menu(cfg)
     return 0
