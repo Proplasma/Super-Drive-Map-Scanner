@@ -358,6 +358,10 @@ def show_status_and_logs(cfg: ScannerConfig) -> None:
 
 def open_html_explorer(cfg: ScannerConfig, open_browser: bool = True) -> int:
     try:
+        index_dir = cfg.output_repo_path / "index"
+        if not index_dir.exists() or not any(index_dir.glob("*_index.csv")):
+            console.print("[cyan]Chưa có dữ liệu bản đồ — tự động quét lần đầu...[/]")
+            run_scan_pipeline(cfg, do_sync=False, silent=False)
         vb = build_html_viewer(cfg)
         console.print(
             f"[green]✔ Đã tạo HTML Explorer:[/] {vb.html_path} "
