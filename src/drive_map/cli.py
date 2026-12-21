@@ -26,6 +26,7 @@ from rich.table import Table
 from . import __version__
 from .config import CONFIG_PATH, LOGS_DIR, ScannerConfig, load_config, save_config
 from .exporter import export_all
+from .history import search_history
 from .html_viewer import build_html_viewer, run_diagnostics
 from .lock import ScanLockError, acquire_lock
 from .logger import (
@@ -405,6 +406,47 @@ def configure_remote(cfg: ScannerConfig) -> None:
         console.print(f"[green]Đã lưu remote_repo_url vào {CONFIG_PATH.name}.[/]")
 
 
+def run_history_view(cfg: ScannerConfig, initial_query: Optional[str] = None) -> None:
+    query = initial_query if initial_query is not None else Prompt.ask(
+        "[bold cyan]Từ khóa lọc lịch sử[/] (Enter để xem tất cả thay đổi gần nhất)", default=""
+    )
+    snaps, events = search_history(cfg, query=query)
+    if not snaps:
+        console.print("[yellow]Chưa có mốc đồng bộ nào trong output_repo/.[/]")
+        return
+    if len(snaps) < 2:
+        s = snaps[0]
+        console.print(
+            Panel(
+                f"Mới chỉ có 1 mốc gốc: [bold]{s.date}[/] (`{s.short_hash}`)\n{s.message}\n\n"
+                "Từ lần đồng bộ tiếp theo, hệ thống sẽ tự động hiển thị Added / Deleted / Modified / Moved tại đây.",
+                title="Lịch sử thay đổi (Timeline)",
+                border_style="cyan",
+            )
+        )
+        return
+    if not events:
+        console.print(f"[yellow]Không tìm thấy thay đổi nào khớp '{query}'.[/]")
+        return
+
+    table = Table(
+        title=f"Lịch sử thay đổi ({len(events)} sự kiện gần nhất)",
+        box=box.SIMPLE_HEAVY,
+        header_style="bold cyan",
+    )
+    table.add_column("Thời gian", width=16)
+    table.add_column("Loại", width=9)
+    table.add_column("Đường dẫn (Cũ → Mới)", overflow="fold")
+    table.add_column("Dung lượng", justify="right", width=14)
+    color_map = {"added": "green", "deleted": "red", "modified": "yellow", "moved": "cyan"}
+    for ev in events:
+        c = color_map.get(ev.kind, "white")
+        p_disp = f"{ev.old_path} → {ev.path}" if ev.kind == "moved" else ev.path
+        sz_disp = f"{format_size(ev.old_size_bytes)} → {format_size(ev.size_bytes)}" if ev.kind == "modified" else format_size(ev.size_bytes)
+        table.add_row(ev.snapshot_date, f"[{c}]{ev.kind.upper()}[/]", rich_escape(p_disp), sz_disp)
+    console.print(table)
+
+
 def interactive_menu(cfg: ScannerConfig) -> None:
     while True:
         console.print()
@@ -425,11 +467,12 @@ def interactive_menu(cfg: ScannerConfig) -> None:
         console.print("  [bold cyan]5.[/] Quản lý lịch tự động (Task Scheduler)")
         console.print("  [bold cyan]6.[/] Cấu hình URL GitHub Private Repo")
         console.print("  [bold cyan]7.[/] Mở giao diện HTML File Explorer (kiểu Windows)")
+        console.print("  [bold cyan]8.[/] Xem & Tìm kiếm Lịch sử thay đổi (Timeline)")
         console.print("  [bold cyan]0.[/] Thoát")
         console.print()
 
         choice = Prompt.ask(
-            "Chọn chức năng", choices=["0", "1", "2", "3", "4", "5", "6", "7"], default="1"
+            "Chọn chức năng", choices=["0", "1", "2", "3", "4", "5", "6", "7", "8"], default="1"
         )
         if choice == "0":
             console.print("[dim]Tạm biệt![/]")
@@ -448,6 +491,8 @@ def interactive_menu(cfg: ScannerConfig) -> None:
             configure_remote(cfg)
         elif choice == "7":
             open_html_explorer(cfg, open_browser=True)
+        elif choice == "8":
+            run_history_view(cfg)
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -463,6 +508,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--schedule-remove", action="store_true", help="Remove scheduled task")
     parser.add_argument("--html", action="store_true", help="Build and open Windows Explorer HTML viewer")
     parser.add_argument("--html-only", action="store_true", help="Build HTML viewer without opening browser")
+    parser.add_argument("--history", action="store_true", help="Show recent timeline change history")
+    parser.add_argument("--history-search", type=str, default=None, help="Search change history by keyword")
     args = parser.parse_args(argv)
 
     cfg = load_config()
@@ -496,6 +543,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         return open_html_explorer(cfg, open_browser=True)
     if args.html_only:
         return open_html_explorer(cfg, open_browser=False)
+    if args.history:
+        run_history_view(cfg, initial_query="")
+        return 0
+    if args.history_search is not None:
+        run_history_view(cfg, initial_query=args.history_search)
+        return 0
 
     interactive_menu(cfg)
     return 0

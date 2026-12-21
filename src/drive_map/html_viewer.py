@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 from .config import LOGS_DIR, PROJECT_ROOT, ScannerConfig
+from .history import build_history_payload
 from .logger import ERRORS_LOG_FILE, load_last_status, tail_file
 
 VIEWER_DIR = PROJECT_ROOT / "viewer"
@@ -379,6 +380,23 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
   .diag-detail { font-size: 12px; color: var(--text-muted); margin-top: 2px; word-break: break-all; }
   pre.log-box { background: var(--bg-toolbar); border: 1px solid var(--border); border-radius: 6px; padding: 10px 12px; font-family: Consolas, "Cascadia Mono", monospace; font-size: 11.5px; overflow: auto; max-height: 280px; white-space: pre-wrap; margin: 6px 0 16px; }
 
+  /* History / Timeline panel */
+  .hist-panel { padding: 16px 20px; }
+  .hist-toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+  .hist-select { height: 30px; padding: 0 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg-toolbar); color: var(--text); font-family: inherit; font-size: 12.5px; max-width: 380px; }
+  .hist-input { height: 30px; padding: 0 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg-toolbar); color: var(--text); font-family: inherit; font-size: 12.5px; min-width: 220px; flex: 1; max-width: 340px; }
+  .chip { padding: 4px 10px; border-radius: 14px; border: 1px solid var(--border); background: var(--bg-toolbar); color: var(--text); font-size: 12px; cursor: pointer; }
+  .chip:hover { background: var(--bg-hover); }
+  .chip.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+  .pill { display: inline-block; padding: 2px 7px; border-radius: 10px; font-size: 11px; font-weight: 600; color: #fff; }
+  .pill.added { background: #107c10; }
+  .pill.deleted { background: #c42b1c; }
+  .pill.modified { background: #b86b00; }
+  .pill.moved { background: #0067c0; }
+  .hist-cards { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; font-size: 12px; }
+  .hist-copy { padding: 2px 7px; border: 1px solid var(--border); border-radius: 4px; background: var(--bg-toolbar); color: var(--text); cursor: pointer; font-size: 11px; }
+  .hist-copy:hover { background: var(--bg-hover); }
+
   /* Status bar */
   .statusbar { display: flex; align-items: center; gap: 14px; padding: 4px 12px; background: var(--bg-toolbar); border-top: 1px solid var(--border); font-size: 12px; color: var(--text-muted); user-select: none; }
   .statusbar .right { margin-left: auto; max-width: 48%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -403,6 +421,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
     <button class="btn active" id="btnViewDetails">☰ Details</button>
     <button class="btn" id="btnViewIcons">⊞ Icons</button>
     <div class="sep"></div>
+    <button class="btn" id="btnHistory">🕒 History</button>
     <button class="btn" id="btnLogs">🩺 Logs &amp; Diagnostics <span id="diagBadge"></span></button>
     <div class="sep"></div>
     <button class="btn" id="btnTheme">🌙 Dark</button>
@@ -460,6 +479,9 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
     searchQuery: "",
     searchResults: [],
     searchTotal: 0,
+    histSnapIdx: 0, // -1 = all snapshots, 0..N = specific commit
+    histKind: "all",
+    histQuery: "",
   };
 
   const SVG = {
@@ -547,6 +569,12 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
     state.mode = "logs";
     state.selected = null;
     pushHist({ mode: "logs", driveIdx: -1, pathSegs: [] });
+    render();
+  }
+  function navigateHistory() {
+    state.mode = "history";
+    state.selected = null;
+    pushHist({ mode: "history", driveIdx: -1, pathSegs: [] });
     render();
   }
 
@@ -637,6 +665,8 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
       html += `<span class="crumb-sep">›</span><span class="crumb">Search: ${esc(state.searchQuery)}</span>`;
     } else if (state.mode === "logs") {
       html += `<span class="crumb-sep">›</span><span class="crumb">Logs &amp; Diagnostics</span>`;
+    } else if (state.mode === "history") {
+      html += `<span class="crumb-sep">›</span><span class="crumb">History &amp; Timeline</span>`;
     }
     bc.innerHTML = html;
   }
@@ -724,6 +754,102 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
     document.getElementById("statusRight").textContent = DATA.generated_at || "";
   }
 
+  function renderHistory() {
+    const content = document.getElementById("content");
+    const snaps = DATA.history || [];
+    if (!snaps.length) {
+      content.innerHTML = `<div class="empty">Chưa có lịch sử commit nào trong <code>output_repo/</code>. Hãy chạy đồng bộ ít nhất 1 lần.</div>`;
+      return;
+    }
+
+    const opts = [`<option value="-1" ${state.histSnapIdx === -1 ? "selected" : ""}>Tất cả mốc (${snaps.length})</option>`];
+    snaps.forEach((s, i) => {
+      const label = s.is_baseline
+        ? `${s.date} · ${s.hash} (Mốc gốc)`
+        : `${s.date} · ${s.hash} (+${s.counts.added} -${s.counts.deleted} ~${s.counts.modified} ⇄${s.counts.moved})`;
+      opts.push(`<option value="${i}" ${state.histSnapIdx === i ? "selected" : ""}>${esc(label)}</option>`);
+    });
+
+    const selectedSnaps = state.histSnapIdx === -1 ? snaps : [snaps[state.histSnapIdx] || snaps[0]];
+    const kw = state.histQuery.trim().toLowerCase();
+    const rows = [];
+    const totals = { added: 0, deleted: 0, modified: 0, moved: 0 };
+    let anyTruncated = false;
+
+    for (const s of selectedSnaps) {
+      totals.added += s.counts.added || 0;
+      totals.deleted += s.counts.deleted || 0;
+      totals.modified += s.counts.modified || 0;
+      totals.moved += s.counts.moved || 0;
+      if (s.truncated) anyTruncated = true;
+      for (const ev of (s.events || [])) {
+        // [kind, path, old_path, size_bytes, old_size_bytes, mtime]
+        const [kind, p, oldP, sz, oldSz, mt] = ev;
+        if (state.histKind !== "all" && kind !== state.histKind) continue;
+        if (kw && !`${p} ${oldP} ${kind}`.toLowerCase().includes(kw)) continue;
+        rows.push({ date: s.date, hash: s.hash, kind, path: p, oldPath: oldP, size: sz, oldSize: oldSz, mtime: mt });
+      }
+    }
+
+    let html = `<div class="hist-panel">
+      <h3 style="margin-top:0">Lịch sử thay đổi theo thời gian (Timeline)</h3>
+      <div class="hist-toolbar">
+        <select class="hist-select" id="histSnapSel">${opts.join("")}</select>
+        <input class="hist-input" id="histSearch" placeholder="Lọc file/thư mục trong lịch sử..." value="${esc(state.histQuery)}" />
+      </div>
+      <div class="hist-cards">
+        <button class="chip ${state.histKind==='all'?'active':''}" data-hk="all">Tất cả</button>
+        <button class="chip ${state.histKind==='added'?'active':''}" data-hk="added">Added: ${totals.added.toLocaleString()}</button>
+        <button class="chip ${state.histKind==='deleted'?'active':''}" data-hk="deleted">Deleted: ${totals.deleted.toLocaleString()}</button>
+        <button class="chip ${state.histKind==='modified'?'active':''}" data-hk="modified">Modified: ${totals.modified.toLocaleString()}</button>
+        <button class="chip ${state.histKind==='moved'?'active':''}" data-hk="moved">Moved: ${totals.moved.toLocaleString()}</button>
+      </div>`;
+
+    if (selectedSnaps.length === 1 && selectedSnaps[0].is_baseline) {
+      html += `<div class="diag-item ok"><div class="diag-title">Mốc gốc ban đầu (${esc(selectedSnaps[0].date)} · ${esc(selectedSnaps[0].hash)})</div><div class="diag-detail">${esc(selectedSnaps[0].message)} — Từ lần đồng bộ tiếp theo, hệ thống sẽ tự động liệt kê mọi thay đổi Thêm / Xóa / Sửa / Di chuyển tại đây.</div></div>`;
+    } else if (!rows.length) {
+      html += `<div class="empty">Không có sự kiện thay đổi nào khớp bộ lọc hiện tại.</div>`;
+    } else {
+      html += `<table class="details"><thead><tr>
+        <th style="width:13%">Thời gian</th>
+        <th style="width:10%">Loại</th>
+        <th style="width:55%">Đường dẫn (Cũ → Mới)</th>
+        <th style="width:14%;text-align:right">Dung lượng</th>
+        <th style="width:8%;text-align:right">Copy</th>
+      </tr></thead><tbody>`;
+      for (const r of rows.slice(0, 500)) {
+        const pathDisp = r.kind === "moved" ? `${esc(r.oldPath)} → ${esc(r.path)}` : esc(r.path);
+        const szDisp = r.kind === "modified" ? `${fmtSize(r.oldSize)} → ${fmtSize(r.size)}` : fmtSize(r.size);
+        html += `<tr>
+          <td>${esc(r.date)}</td>
+          <td><span class="pill ${esc(r.kind)}">${esc(r.kind.toUpperCase())}</span></td>
+          <td title="${esc(r.path)}">${pathDisp}</td>
+          <td style="text-align:right">${szDisp}</td>
+          <td style="text-align:right"><button class="hist-copy" data-cp="${esc(r.path)}">Copy</button></td>
+        </tr>`;
+      }
+      html += `</tbody></table>`;
+      if (anyTruncated || rows.length > 500) {
+        html += `<div class="diag-detail" style="margin-top:8px">Lưu ý: đang hiển thị tối đa ${Math.min(rows.length, 500)} sự kiện gần nhất để giữ tốc độ mượt (tổng số đếm phía trên vẫn chính xác 100%).</div>`;
+      }
+    }
+    html += `</div>`;
+    content.innerHTML = html;
+
+    document.getElementById("histSnapSel").onchange = e => { state.histSnapIdx = Number(e.target.value); renderHistory(); };
+    const hInput = document.getElementById("histSearch");
+    hInput.oninput = e => { state.histQuery = e.target.value; renderHistory(); const el = document.getElementById("histSearch"); if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); } };
+    content.querySelectorAll(".chip[data-hk]").forEach(btn => {
+      btn.onclick = () => { state.histKind = btn.dataset.hk; renderHistory(); };
+    });
+    content.querySelectorAll(".hist-copy[data-cp]").forEach(btn => {
+      btn.onclick = () => { navigator.clipboard?.writeText(btn.dataset.cp).catch(()=>{}); toast("Đã copy: " + btn.dataset.cp); };
+    });
+
+    document.getElementById("statusCount").textContent = `${rows.length.toLocaleString()} change events`;
+    document.getElementById("statusRight").textContent = `${snaps.length} snapshots`;
+  }
+
   function render() {
     document.getElementById("genStamp").textContent = `Snapshot: ${DATA.generated_at || ""}`;
     document.getElementById("btnBack").disabled = state.histPos <= 0;
@@ -731,6 +857,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
     document.getElementById("btnUp").disabled = state.mode !== "folder";
     document.getElementById("btnViewDetails").classList.toggle("active", state.view === "details");
     document.getElementById("btnViewIcons").classList.toggle("active", state.view === "icons");
+    document.getElementById("btnHistory").classList.toggle("active", state.mode === "history");
     document.getElementById("btnLogs").classList.toggle("active", state.mode === "logs");
     document.getElementById("btnCopy").disabled = !state.selected;
     document.getElementById("btnOpenParent").disabled = !state.selected || state.mode !== "search";
@@ -742,6 +869,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
     const titleMap = {
       home: "📁 This PC — Super Drive Map Explorer",
       logs: "🩺 Logs & Diagnostics",
+      history: "🕒 History & Timeline",
       search: `🔍 Search: ${state.searchQuery}`,
       folder: `📁 ${state.pathSegs.length ? state.pathSegs[state.pathSegs.length - 1] : drives[state.driveIdx]?.[0] || ""}`,
     };
@@ -752,6 +880,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     if (state.mode === "home") renderHome();
     else if (state.mode === "logs") renderLogs();
+    else if (state.mode === "history") renderHistory();
     else if (state.mode === "search") {
       const items = sortItems(state.searchResults.map(h => ({ ...h, type: getExt(h.name) ? `${getExt(h.name).slice(1).toUpperCase()} File` : "File" })));
       renderItems(items);
@@ -833,6 +962,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
   document.getElementById("btnOpenParent").onclick = () => { if (state.selected && state.mode === "search") { document.getElementById("searchInput").value = ""; navigateFolder(state.selected.driveIdx, state.selected.segs); } };
   document.getElementById("btnViewDetails").onclick = () => { state.view = "details"; render(); };
   document.getElementById("btnViewIcons").onclick = () => { state.view = "icons"; render(); };
+  document.getElementById("btnHistory").onclick = () => { if (state.mode === "history") navigateHome(); else navigateHistory(); };
   document.getElementById("btnLogs").onclick = () => { if (state.mode === "logs") navigateHome(); else navigateLogs(); };
   document.getElementById("btnTheme").onclick = () => {
     const dark = document.documentElement.getAttribute("data-theme") === "dark";
@@ -871,10 +1001,12 @@ def build_html_viewer(cfg: ScannerConfig) -> ViewerBuildResult:
 
     today_name = f"{datetime.now().strftime('%Y-%m-%d')}.log"
     diagnostics = run_diagnostics(cfg)
+    history_payload = build_history_payload(cfg)
     payload = {
         "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "drives": compact_drives,
         "diagnostics": diagnostics,
+        "history": history_payload,
         "today_log_name": today_name,
         "today_log": tail_file(LOGS_DIR / today_name, 150),
         "errors_log": tail_file(ERRORS_LOG_FILE, 150),
